@@ -201,49 +201,137 @@ router.put("/record", async (req, res) => {
 });
 
 // ── POST /api/attendance/notify-whatsapp ──────────────────────────────────────
+/**
+ * Sends WhatsApp notifications to parents of absent (and optionally late) students
+ * using the Rhaitech WABA API (https://api.rhaitech.online/api/create-message).
+ *
+ * Body:  { date: "YYYY-MM-DD", includeLate?: boolean }
+ *
+ * Template variables sent:
+ *   {variableKey1} = student name
+ *   {variableKey2} = status  ("Absent" | "Late")
+ *   {variableKey3} = formatted date/time
+ */
 router.post("/notify-whatsapp", async (req, res) => {
-  const { date } = req.body;
+  const axios    = require("axios");
+  const FormData = require("form-data");
+
+  const { date, includeLate = false } = req.body;
 
   if (!date) {
     return res.status(400).json({ success: false, error: "date is required" });
   }
 
+  // ── WABA credentials (always prefer env vars) ──────────────────────────────
+  const WABA_API_URL  = process.env.WHATSAPP_API_URL   || "https://api.rhaitech.online/api/create-message";
+  const WABA_APP_KEY  = process.env.WHATSAPP_APP_KEY   || process.env.WABA_APPKEY  || "5a045d2e-78ca-4b46-80d7-aa12fa7d879d";
+  const WABA_AUTH_KEY = process.env.WHATSAPP_AUTH_KEY  || process.env.WABA_AUTHKEY || "EuGvoYSMbgDmtYCdcHIc9XGnQsghf9oUkqhaJ9tQQ5fQAf64vi";
+  const TEMPLATE_ID   = process.env.WHATSAPP_TEMPLATE_ID || "Present";
+  const LANGUAGE      = process.env.WHATSAPP_LANGUAGE    || "en";
+
   try {
     const result = await getAttendanceForDate(date);
 
-    const absentStudents = result.records.filter(
-      (r) => r.status === "Absent"
-    );
-    const lateStudents = result.records.filter(
-      (r) => r.status === "Late"
-    );
-
-    // ─────────────────────────────────────────────────────────────────────────
-    // TODO: Wire up to Twilio WhatsApp / WhatsApp Business API here.
-    //
-    // Example (Twilio):
-    //   const twilio = require("twilio")(process.env.TWILIO_ACCOUNT_SID, process.env.TWILIO_AUTH_TOKEN);
-    //   for (const r of absentStudents) {
-    //     await twilio.messages.create({
-    //       from: "whatsapp:+14155238886",
-    //       to:   `whatsapp:+91${r.student.contact}`,
-    //       body: `Dear ${r.student.parentName || "Parent"}, your ward ${r.student.name} was ABSENT on ${date}.`,
-    //     });
-    //   }
-    // ─────────────────────────────────────────────────────────────────────────
-
-    console.log(`[WhatsApp] Date: ${date}`);
-    console.log(`  Absent (${absentStudents.length}):`, absentStudents.map((r) => r.student.name).join(", "));
-    console.log(`  Late   (${lateStudents.length}):`,  lateStudents.map((r) => r.student.name).join(", "));
-
-    return res.json({
-      success: true,
-      message: `Notification summary for ${date}: ${absentStudents.length} absent, ${lateStudents.length} late. (WhatsApp integration is a placeholder — wire to Twilio or WhatsApp Business API.)`,
-      absent:  absentStudents.map((r) => ({ name: r.student.name, contact: r.student.contact, parentMobile: r.student.parentMobile })),
-      late:    lateStudents.map((r)   => ({ name: r.student.name, contact: r.student.contact, parentMobile: r.student.parentMobile })),
+    // Collect students to notify (absent always; late only when includeLate=true)
+    const toNotify = result.records.filter((r) => {
+      if (r.status === "Absent") return true;
+      if (includeLate && r.status === "Late") return true;
+      return false;
     });
+
+    if (toNotify.length === 0) {
+      return res.json({
+        success: true,
+        message: `No absent${includeLate ? "/late" : ""} students found for ${date}.`,
+        date,
+        summary: { absent: 0, late: 0, queued: 0 },
+      });
+    }
+
+    // ── Respond immediately so Nginx doesn't time out ──────────────────────
+    res.json({
+      success: true,
+      message: `WhatsApp notifications started in background for ${toNotify.length} student(s).`,
+      date,
+      summary: {
+        absent:  result.records.filter((r) => r.status === "Absent").length,
+        late:    result.records.filter((r) => r.status === "Late").length,
+        queued:  toNotify.length,
+      },
+    });
+
+    // ── Background sending loop ────────────────────────────────────────────
+    (async () => {
+      let sent = 0, failed = 0, skipped = 0;
+
+      for (const record of toNotify) {
+        try {
+          const student = record.student;
+
+          // Prefer parentMobile; fall back to student's own contact number
+          const rawMobile = student.parentMobile || student.contact;
+          if (!rawMobile) {
+            skipped++;
+            console.warn(`[WhatsApp] ⚠️ Skipped ${student.name} — no mobile number`);
+            continue;
+          }
+
+          // Normalise → 91XXXXXXXXXX
+          let mobile = String(rawMobile).replace(/\D/g, "");
+          if (!mobile.startsWith("91")) mobile = "91" + mobile;
+
+          // Human-readable date for the template
+          const formattedDate = new Date(date).toLocaleString("en-IN", {
+            day:    "2-digit",
+            month:  "2-digit",
+            year:   "numeric",
+            hour:   "2-digit",
+            minute: "2-digit",
+            hour12: true,
+          });
+
+          const form = new FormData();
+          form.append("appkey",      WABA_APP_KEY);
+          form.append("authkey",     WABA_AUTH_KEY);
+          form.append("to",          mobile);
+          form.append("template_id", TEMPLATE_ID);
+          form.append("language",    LANGUAGE);
+
+          // ── Template variables — adjust keys to match your WABA template ──
+          form.append("variables[{variableKey1}]", student.name);
+          form.append("variables[{variableKey2}]", record.status);  // "Absent" or "Late"
+          form.append("variables[{variableKey3}]", formattedDate);
+
+          const response = await axios.post(WABA_API_URL, form, {
+            headers: form.getHeaders(),
+            timeout: 30000,
+          });
+
+          sent++;
+          console.log(
+            `[WhatsApp] ✅ Sent to ${student.name} (${mobile}) — ${record.status}`,
+            response.data
+          );
+        } catch (err) {
+          failed++;
+          const errMsg = err.response?.data?.message || err.response?.data || err.message;
+          console.error(
+            `[WhatsApp] ❌ Failed for ${record.student?.name || "Unknown"}:`,
+            errMsg
+          );
+        }
+
+        // 1.5 s delay between messages to respect Rhaitech rate limits
+        await new Promise((r) => setTimeout(r, 1500));
+      }
+
+      console.log(
+        `[WhatsApp] Batch done — Sent: ${sent}, Failed: ${failed}, Skipped: ${skipped}`
+      );
+    })().catch((err) => console.error("[WhatsApp] Background loop error:", err));
+
   } catch (err) {
-    console.error("[WhatsApp] POST /notify-whatsapp", err.message);
+    console.error("[WhatsApp] POST /notify-whatsapp", err);
     return res.status(500).json({ success: false, error: err.message });
   }
 });
